@@ -133,21 +133,45 @@
 
     /**
      * Captures the current video frame onto an offscreen canvas.
-     * Optionally enhances grayscale contrast for clearer OCR recognition.
+     * Supports optional bounding-box cropping (`cropRect: [x, y, w, h]`)
+     * and grayscale contrast enhancement for clearer OCR recognition.
      */
     captureFrame(options = {}) {
       if (!this.isActive || !this.videoEl || this.videoEl.videoWidth === 0) {
         return null;
       }
 
+      const vw = this.videoEl.videoWidth;
+      const vh = this.videoEl.videoHeight;
+
+      let sx = 0;
+      let sy = 0;
+      let sw = vw;
+      let sh = vh;
+
+      if (Array.isArray(options.cropRect) && options.cropRect.length === 4) {
+        const [rx, ry, rw, rh] = options.cropRect;
+        const padX = rw * 0.12;
+        const padY = rh * 0.12;
+        sx = Math.max(0, Math.floor(rx - padX));
+        sy = Math.max(0, Math.floor(ry - padY));
+        const ex = Math.min(vw, Math.ceil(rx + rw + padX));
+        const ey = Math.min(vh, Math.ceil(ry + rh + padY));
+        sw = Math.max(24, ex - sx);
+        sh = Math.max(24, ey - sy);
+      }
+
+      // Upscale small crops slightly so Tesseract reads small bottle/sign text cleanly
+      const scale = sw < 420 ? Math.min(2, Math.ceil(480 / sw)) : 1;
+      const width = Math.round(sw * scale);
+      const height = Math.round(sh * scale);
+
       const canvas = document.createElement("canvas");
-      const width = this.videoEl.videoWidth;
-      const height = this.videoEl.videoHeight;
       canvas.width = width;
       canvas.height = height;
 
       const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      ctx.drawImage(this.videoEl, 0, 0, width, height);
+      ctx.drawImage(this.videoEl, sx, sy, sw, sh, 0, 0, width, height);
 
       if (options.enhanceForOcr) {
         const imageData = ctx.getImageData(0, 0, width, height);

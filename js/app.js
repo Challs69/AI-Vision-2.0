@@ -6,8 +6,8 @@
   const STORAGE_KEY = "visionmate_prefs_v1";
 
   /**
-   * Coordinates UI controls, keyboard shortcuts, live detection loop,
-   * hybrid continuous monitoring, OCR reading, and voice commands.
+   * Coordinates UI controls, keyboard shortcuts, live YOLO26n detection loop,
+   * automatic object announcements, targeted OCR reading, offline SW, and voice commands.
    */
   class VisionMateApp {
     constructor() {
@@ -21,12 +21,17 @@
         badgeModel: document.getElementById("badge-model"),
         badgeCamera: document.getElementById("badge-camera"),
         badgeVoice: document.getElementById("badge-voice"),
+        badgeSpeech: document.getElementById("badge-speech"),
+        badgeOffline: document.getElementById("badge-offline"),
         cameraLabel: document.getElementById("camera-label"),
+        detectionStatus: document.getElementById("detection-status"),
         fpsLabel: document.getElementById("fps-label"),
+        speechStatusChip: document.getElementById("speech-status-chip"),
         ocrStatus: document.getElementById("ocr-status"),
 
         btnStartHero: document.getElementById("btn-start-camera-hero"),
-        btnToggleCamera: document.getElementById("btn-toggle-camera"),
+        btnStartCamera: document.getElementById("btn-start-camera"),
+        btnStopCamera: document.getElementById("btn-stop-camera"),
         btnDescribe: document.getElementById("btn-describe"),
         btnIdentify: document.getElementById("btn-identify"),
         btnReadText: document.getElementById("btn-read-text"),
@@ -70,6 +75,7 @@
       this.isDetectingFrame = false;
       this.hazardBannerTimer = null;
       this.historyItems = [];
+      this.swReady = false;
     }
 
     async init() {
@@ -77,18 +83,89 @@
       this._bindEvents();
       this._wireCallbacks();
       this._updateControlStates();
+      this._registerServiceWorker();
 
       try {
         await this.vision.loadModel();
-        this._setPill(this.els.badgeModel, "AI Model: Ready", "ready");
+        const accel = this.vision.device === "webgpu" ? "WebGPU" : "WASM";
+        this._setPill(this.els.badgeModel, `YOLO26n: Ready (${accel})`, "ready");
+        this._updateOfflineBadge();
       } catch (err) {
-        this._setPill(this.els.badgeModel, "AI Model: Unavailable", "error");
+        this._setPill(this.els.badgeModel, "YOLO26n: Unavailable", "error");
         this.announce(err.message, { priority: "command" });
       }
     }
 
+    async _registerServiceWorker() {
+      if (!("serviceWorker" in navigator) || !/^https?:$/.test(global.location.protocol)) {
+        this._setPill(this.els.badgeOffline, "Offline: Browser Cache", "idle");
+        return;
+      }
+
+      try {
+        const reg = await navigator.serviceWorker.register("./sw.js", { scope: "./" });
+        if (reg.active || navigator.serviceWorker.controller) {
+          this.swReady = true;
+        }
+        reg.addEventListener("updatefound", () => {
+          const worker = reg.installing;
+          if (!worker) return;
+          worker.addEventListener("statechange", () => {
+            if (worker.state === "activated") {
+              this.swReady = true;
+              this._updateOfflineBadge();
+            }
+          });
+        });
+        this._updateOfflineBadge();
+      } catch (_err) {
+        this._updateOfflineBadge();
+      }
+    }
+
+    _updateOfflineBadge() {
+      const online = typeof navigator !== "undefined" ? navigator.onLine : true;
+      if (!online) {
+        this._setPill(
+          this.els.badgeOffline,
+          this.vision.modelCached ? "Offline Mode (Cached)" : "Offline",
+          this.vision.modelCached ? "ready" : "error"
+        );
+        return;
+      }
+
+      if (this.vision.modelCached && this.swReady) {
+        this._setPill(this.els.badgeOffline, "Offline: Ready", "ready");
+      } else if (this.vision.modelCached) {
+        this._setPill(this.els.badgeOffline, "Offline: Model Cached", "ready");
+      } else {
+        this._setPill(this.els.badgeOffline, "Offline: Caching…", "loading");
+      }
+    }
+
     _wireCallbacks() {
+      this.vision.onStatus = (status) => {
+        if (!status) return;
+        if (status.state === "loading") {
+          this._setPill(this.els.badgeModel, status.label || "YOLO26n: Loading…", "loading");
+        } else if (status.state === "ready") {
+          this._setPill(this.els.badgeModel, status.label, "ready");
+          this._updateOfflineBadge();
+        } else if (status.state === "error") {
+          this._setPill(this.els.badgeModel, status.label || "YOLO26n: Error", "error");
+        }
+      };
+
       this.audio.onVoicesLoaded = (voices) => this._populateVoices(voices);
+      this.audio.onSpeakingChange = (speaking) => {
+        if (speaking) {
+          this._setPill(this.els.badgeSpeech, "Voice Output: Speaking", "speaking");
+          this.els.speechStatusChip.textContent = "Speech: Speaking";
+        } else {
+          this._setPill(this.els.badgeSpeech, "Voice Output: Idle", "idle");
+          this.els.speechStatusChip.textContent = "Speech: Idle";
+        }
+      };
       this.audio.onAnnounce = (text, meta) => {
         this.els.latestAnnouncement.textContent = text;
         if (meta.recordHistory) {
@@ -102,17 +179,20 @@
 
       this.voice.onStatusChange = (status) => {
         if (status === "listening") {
-          this._setPill(this.els.badgeVoice, "Voice: Listening", "ready");
+          this._setPill(this.els.badgeVoice, "Voice Input: Listening", "ready");
           this.els.btnToggleVoice.setAttribute("aria-pressed", "true");
-          this.els.btnToggleVoice.querySelector(".btn-title").textContent = "Voice Commands: On";
+          this.els.btnToggleVoice.setAttribute("aria-label", "Stop listening for voice commands");
+          this.els.btnToggleVoice.querySelector(".btn-title").textContent = "Stop Listening";
         } else if (status === "error") {
-          this._setPill(this.els.badgeVoice, "Voice: Blocked", "error");
+          this._setPill(this.els.badgeVoice, "Voice Input: Blocked", "error");
           this.els.btnToggleVoice.setAttribute("aria-pressed", "false");
-          this.els.btnToggleVoice.querySelector(".btn-title").textContent = "Voice Commands: Off";
+          this.els.btnToggleVoice.setAttribute("aria-label", "Start listening for voice commands");
+          this.els.btnToggleVoice.querySelector(".btn-title").textContent = "Start Listening";
         } else {
-          this._setPill(this.els.badgeVoice, "Voice: Off", "idle");
+          this._setPill(this.els.badgeVoice, "Voice Input: Off", "idle");
           this.els.btnToggleVoice.setAttribute("aria-pressed", "false");
-          this.els.btnToggleVoice.querySelector(".btn-title").textContent = "Voice Commands: Off";
+          this.els.btnToggleVoice.setAttribute("aria-label", "Start listening for voice commands");
+          this.els.btnToggleVoice.querySelector(".btn-title").textContent = "Start Listening";
         }
       };
 
@@ -128,11 +208,15 @@
       this.voice.onCommand = (intent, transcript) => {
         this._handleVoiceIntent(intent, transcript);
       };
+
+      global.addEventListener("online", () => this._updateOfflineBadge());
+      global.addEventListener("offline", () => this._updateOfflineBadge());
     }
 
     _bindEvents() {
       this.els.btnStartHero.addEventListener("click", () => this.startCameraAndAssistant());
-      this.els.btnToggleCamera.addEventListener("click", () => this.toggleCamera());
+      this.els.btnStartCamera.addEventListener("click", () => this.startCameraAndAssistant());
+      this.els.btnStopCamera.addEventListener("click", () => this.stopCamera());
       this.els.btnSwitchCamera.addEventListener("click", () => this.switchCamera());
 
       this.els.btnDescribe.addEventListener("click", () => this.runSceneCommand("describe"));
@@ -230,26 +314,16 @@
     }
 
     async startCameraAndAssistant() {
+      if (this.camera.isActive) return;
       const started = await this.startCamera();
       if (started && !this.monitoringEnabled) {
         this.setMonitoring(true, { silent: true });
       }
       if (started) {
         this.announce(
-          "VisionMate camera is active and continuous monitoring is on. Say Describe my surroundings, Read text, or Help at any time.",
+          "VisionMate camera is active and automatic object announcements are on. Say What can you see, Is there a chair nearby, or Read text at any time.",
           { priority: "command", earcon: "success" }
         );
-      }
-    }
-
-    async toggleCamera() {
-      if (this.camera.isActive) {
-        this.stopCamera();
-      } else {
-        const started = await this.startCamera();
-        if (started) {
-          this.announce("Camera started.", { priority: "command", earcon: "success" });
-        }
       }
     }
 
@@ -259,15 +333,16 @@
         const label = await this.camera.start();
         this.els.placeholder.classList.add("hidden");
         this.els.cameraLabel.textContent = label;
+        this.els.detectionStatus.textContent = this.vision.modelReady
+          ? "Detection: Running"
+          : "Detection: Waiting for model…";
         this._setPill(this.els.badgeCamera, "Camera: Active", "ready");
-        this.els.btnToggleCamera.setAttribute("aria-pressed", "true");
-        this.els.btnToggleCamera.querySelector(".btn-title").textContent = "Stop Camera";
-        this.els.btnToggleCamera.querySelector(".btn-hint").textContent = "Pause live feed";
         this._updateControlStates();
         this._startDetectionLoop();
         return true;
       } catch (err) {
         this._setPill(this.els.badgeCamera, "Camera: Error", "error");
+        this.els.detectionStatus.textContent = "Detection: Camera error";
         this.announce(
           `Unable to access camera. ${err && err.message ? err.message : "Please check camera permissions."}`,
           { priority: "command" }
@@ -277,17 +352,16 @@
     }
 
     stopCamera() {
+      if (!this.camera.isActive) return;
       this._stopDetectionLoop();
       this.setMonitoring(false, { silent: true });
       this.camera.stop();
       this.vision.resetTracking();
       this.els.placeholder.classList.remove("hidden");
       this.els.cameraLabel.textContent = "No camera active";
+      this.els.detectionStatus.textContent = "Detection: Idle";
       this.els.fpsLabel.textContent = "0 detections";
       this._setPill(this.els.badgeCamera, "Camera: Off", "idle");
-      this.els.btnToggleCamera.setAttribute("aria-pressed", "false");
-      this.els.btnToggleCamera.querySelector(".btn-title").textContent = "Start Camera";
-      this.els.btnToggleCamera.querySelector(".btn-hint").textContent = "Activate live view";
       this._renderDetections([]);
       this._updateControlStates();
       this.announce("Camera stopped.", { priority: "command" });
@@ -313,11 +387,13 @@
       const tick = async () => {
         if (!this.camera.isActive) return;
 
-        if (!this.isDetectingFrame && this.vision.modelReady) {
+        if (!document.hidden && !this.isDetectingFrame && this.vision.modelReady) {
           this.isDetectingFrame = true;
           try {
             const detections = await this.vision.detectFrame();
             this._renderDetections(detections);
+            const backendLabel = this.vision.device === "webgpu" ? "WebGPU" : "WASM";
+            this.els.detectionStatus.textContent = `Running · ${backendLabel} (${this.vision.lastInferenceMs} ms)`;
 
             if (this.monitoringEnabled) {
               const alert = this.vision.evaluateMonitoringAnnouncement({
@@ -333,14 +409,15 @@
               }
             }
           } catch (_err) {
-            // Keep detection loop resilient across single-frame hiccups
+            this.els.detectionStatus.textContent = "Detection: Retrying…";
           } finally {
             this.isDetectingFrame = false;
           }
         }
 
         if (this.camera.isActive) {
-          this.detectionTimer = global.setTimeout(tick, 750);
+          const intervalMs = this.vision.device === "webgpu" ? 280 : 600;
+          this.detectionTimer = global.setTimeout(tick, intervalMs);
         }
       };
 
@@ -357,7 +434,7 @@
 
     toggleMonitoring() {
       if (!this.camera.isActive) {
-        this.announce("Please start the camera before enabling continuous monitoring.", {
+        this.announce("Please start the camera before enabling automatic object announcements.", {
           priority: "command",
         });
         return;
@@ -369,14 +446,14 @@
       this.monitoringEnabled = Boolean(enabled);
       this.els.btnToggleMonitoring.setAttribute("aria-pressed", String(this.monitoringEnabled));
       this.els.btnToggleMonitoring.querySelector(".btn-title").textContent = this.monitoringEnabled
-        ? "Continuous Monitoring: On"
-        : "Continuous Monitoring: Off";
+        ? "Auto-Announce: On"
+        : "Auto-Announce: Off";
 
       if (!options.silent) {
         this.announce(
           this.monitoringEnabled
-            ? "Continuous monitoring enabled. I will announce hazards and important changes."
-            : "Continuous monitoring paused.",
+            ? "Automatic object announcements enabled. I will announce new objects and hazards."
+            : "Automatic object announcements paused.",
           { priority: "command", earcon: "click" }
         );
       }
@@ -390,11 +467,23 @@
         try {
           this.voice.start();
           this.announce(
-            "Voice commands active. You can say What do you see, Describe my surroundings, Identify this object, or Read text.",
+            "Listening for voice commands. Ask What can you see, Is there a chair nearby, or Read text.",
             { priority: "command", earcon: "listen" }
           );
         } catch (err) {
           this.announce(err.message, { priority: "command" });
+        }
+      }
+    }
+
+    async _ensureFreshDetections() {
+      if (!this.isDetectingFrame && this.vision.modelReady) {
+        this.isDetectingFrame = true;
+        try {
+          const detections = await this.vision.detectFrame();
+          this._renderDetections(detections);
+        } finally {
+          this.isDetectingFrame = false;
         }
       }
     }
@@ -405,27 +494,35 @@
         return;
       }
       if (!this.vision.modelReady) {
-        this.announce("The vision model is still loading. Please wait a moment.", {
+        this.announce("The YOLO26n vision model is still loading. Please wait a moment.", {
           priority: "command",
         });
         return;
       }
 
-      if (!this.isDetectingFrame) {
-        this.isDetectingFrame = true;
-        try {
-          const detections = await this.vision.detectFrame();
-          this._renderDetections(detections);
-        } finally {
-          this.isDetectingFrame = false;
-        }
-      }
-
+      await this._ensureFreshDetections();
       const description = this.vision.buildSceneDescription(mode);
       this.announce(description, { priority: "command", earcon: "click" });
     }
 
-    async readTextFromCamera() {
+    async runObjectQuery(query) {
+      if (!this.camera.isActive) {
+        this.announce("The camera is off. Please start the camera first.", { priority: "command" });
+        return;
+      }
+      if (!this.vision.modelReady) {
+        this.announce("The YOLO26n vision model is still loading. Please wait a moment.", {
+          priority: "command",
+        });
+        return;
+      }
+
+      await this._ensureFreshDetections();
+      const answer = this.vision.findObject(query);
+      this.announce(answer, { priority: "command", earcon: "click" });
+    }
+
+    async readTextFromCamera(targetHint = "") {
       if (!this.camera.isActive) {
         this.announce("The camera is off. Please start the camera to read text.", {
           priority: "command",
@@ -433,18 +530,39 @@
         return;
       }
 
-      this.announce("Scanning for text. Hold steady.", {
+      const targetDesc = targetHint ? ` on ${targetHint}` : "";
+      this.announce(`Scanning for text${targetDesc}. Hold steady.`, {
         priority: "command",
         recordHistory: false,
         earcon: "click",
       });
 
-      const snapshot = this.camera.captureFrame({ enhanceForOcr: true });
       try {
-        const text = await this.ocr.readCanvas(snapshot);
-        if (text === null) {
-          return;
+        let text = "";
+        // If user asked to read a specific detected object (e.g., "read this bottle"),
+        // try reading a cropped region around that object first, then fall back to full frame.
+        const cropBox =
+          targetHint && targetHint !== "price"
+            ? this.vision.getBestBoxForTarget(targetHint)
+            : null;
+
+        if (cropBox) {
+          const croppedSnapshot = this.camera.captureFrame({
+            enhanceForOcr: true,
+            cropRect: cropBox,
+          });
+          const cropText = await this.ocr.readCanvas(croppedSnapshot);
+          if (cropText === null) return;
+          text = cropText;
         }
+
+        if (!text) {
+          const snapshot = this.camera.captureFrame({ enhanceForOcr: true });
+          const fullText = await this.ocr.readCanvas(snapshot);
+          if (fullText === null) return;
+          text = fullText;
+        }
+
         if (!text) {
           this.announce(
             "I couldn't find any readable text in view. Try moving closer or improving the lighting.",
@@ -452,14 +570,19 @@
           );
           return;
         }
-        this.announce(`Text reads: ${text}`, { priority: "command", earcon: "success" });
+
+        const spoken =
+          targetHint === "price" ? this.ocr.extractPriceText(text) : `Text reads: ${text}`;
+        this.announce(spoken, { priority: "command", earcon: "success" });
       } catch (err) {
         this.announce(`Text reading failed. ${err.message || ""}`, { priority: "command" });
       }
     }
 
-    _handleVoiceIntent(intent) {
-      switch (intent) {
+    _handleVoiceIntent(parsed) {
+      const intent = typeof parsed === "string" ? { type: parsed } : parsed || { type: "unknown" };
+
+      switch (intent.type) {
         case "what_do_you_see":
           this.runSceneCommand("what_see");
           break;
@@ -469,11 +592,14 @@
         case "identify_object":
           this.runSceneCommand("identify");
           break;
+        case "find_object":
+          this.runObjectQuery(intent.query);
+          break;
         case "check_hazards":
           this.runSceneCommand("hazards");
           break;
         case "read_text":
-          this.readTextFromCamera();
+          this.readTextFromCamera(intent.target || "");
           break;
         case "start_monitoring":
           if (!this.camera.isActive) {
@@ -508,7 +634,7 @@
           break;
         case "help":
           this.announce(
-            "You can say: What do you see, Describe my surroundings, Identify this object, Read text, Check for hazards, Start monitoring, Stop monitoring, Switch camera, Repeat, or Stop talking.",
+            "You can say: What can you see, What is in front of me, Is there a chair nearby, Read text, Read this bottle, Read the price, Check for hazards, Stop monitoring, Switch camera, Repeat, or Stop talking.",
             { priority: "command" }
           );
           break;
@@ -594,6 +720,8 @@
 
     _updateControlStates() {
       const active = this.camera.isActive;
+      this.els.btnStartCamera.disabled = active;
+      this.els.btnStopCamera.disabled = !active;
       this.els.btnDescribe.disabled = !active;
       this.els.btnIdentify.disabled = !active;
       this.els.btnReadText.disabled = !active;
@@ -638,7 +766,13 @@
     _setPill(el, text, state) {
       if (!el) return;
       el.textContent = text;
-      el.classList.remove("status-idle", "status-loading", "status-ready", "status-error");
+      el.classList.remove(
+        "status-idle",
+        "status-loading",
+        "status-ready",
+        "status-error",
+        "status-speaking"
+      );
       el.classList.add(`status-${state}`);
     }
 

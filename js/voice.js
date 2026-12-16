@@ -83,9 +83,9 @@
           this.onTranscript(transcript);
         }
 
-        const intent = VoiceAssistant.parseIntent(transcript);
+        const parsed = VoiceAssistant.parseIntent(transcript);
         if (typeof this.onCommand === "function") {
-          this.onCommand(intent, transcript);
+          this.onCommand(parsed, transcript);
         }
       };
 
@@ -133,7 +133,8 @@
     }
 
     /**
-     * Maps natural spoken phrases to VisionMate actions.
+     * Maps natural spoken phrases to structured VisionMate intents.
+     * Returns `{ type, query?, target? }`.
      */
     static parseIntent(rawTranscript) {
       const text = String(rawTranscript || "")
@@ -142,46 +143,86 @@
         .replace(/\s+/g, " ")
         .trim();
 
-      if (/^(stop|quiet|silence|mute|shut up|be quiet|cancel speech)\b/.test(text) || /\bstop talking\b/.test(text)) {
-        return "stop_speech";
+      if (
+        /^(stop|quiet|silence|mute|shut up|be quiet|cancel speech)\b/.test(text) ||
+        /\bstop talking\b/.test(text) ||
+        /\bstop speaking\b/.test(text)
+      ) {
+        return { type: "stop_speech" };
       }
       if (/\b(start|enable|turn on|resume)\b.*\bmonitor/.test(text) || text === "monitor on") {
-        return "start_monitoring";
+        return { type: "start_monitoring" };
       }
       if (/\b(stop|disable|turn off|pause)\b.*\bmonitor/.test(text) || text === "monitor off") {
-        return "stop_monitoring";
+        return { type: "stop_monitoring" };
       }
       if (/\b(switch|flip|change|toggle)\b.*\bcamera\b/.test(text)) {
-        return "switch_camera";
+        return { type: "switch_camera" };
       }
       if (/\b(start|open|turn on)\b.*\bcamera\b/.test(text)) {
-        return "start_camera";
+        return { type: "start_camera" };
       }
       if (/\b(stop|close|turn off)\b.*\bcamera\b/.test(text)) {
-        return "stop_camera";
+        return { type: "stop_camera" };
       }
+
+      // Targeted or general OCR requests:
+      // "Read the text in front of me", "Read this bottle", "Read the price",
+      // "Read the bus stop name", "Read the signboard", "What does this say?"
       if (/\b(read|scan|ocr)\b/.test(text) || /\bwhat does (this|it|that) say\b/.test(text)) {
-        return "read_text";
+        let target = "";
+        const priceMatch = /\b(price|cost|amount|tag)\b/.test(text);
+        if (priceMatch) {
+          target = "price";
+        } else {
+          const objMatch = text.match(
+            /\b(?:read|scan)\s+(?:the|this|that|my)?\s*(bottle|book|signboard|sign|bus stop name|bus stop|label|menu|screen|phone|laptop|box|package)\b/
+          );
+          if (objMatch && objMatch[1]) {
+            target = objMatch[1];
+          }
+        }
+        return { type: "read_text", target };
       }
+
       if (/\b(hazard|hazards|danger|safe|obstacle|obstacles|clear)\b/.test(text)) {
-        return "check_hazards";
+        return { type: "check_hazards" };
       }
+
+      // Object-specific queries:
+      // "Is there a chair nearby?", "Do you see a bottle?", "Where is my phone?"
+      const objectQueryMatch = text.match(
+        /^(?:is there|are there|can you see|do you see|where is|find|locate)\s+(?:a|an|the|my|any)?\s*(.+?)(?:\s+(?:nearby|near me|around|here|there|ahead|in front of me|visible))?$/
+      );
+      if (objectQueryMatch && objectQueryMatch[1]) {
+        const cleanedQuery = objectQueryMatch[1]
+          .replace(/\b(nearby|near me|around|here|there|in front of me|visible)\b/g, "")
+          .trim();
+        if (cleanedQuery && !/^(anything|something|objects|everything)$/.test(cleanedQuery)) {
+          return { type: "find_object", query: cleanedQuery };
+        }
+      }
+
       if (/\b(identify|what is this|what is that|whats this|focus)\b/.test(text)) {
-        return "identify_object";
+        return { type: "identify_object" };
       }
       if (/\b(describe|surroundings|around me|environment|scene)\b/.test(text)) {
-        return "describe_surroundings";
+        return { type: "describe_surroundings" };
       }
-      if (/\b(what do you see|what can you see|whats in front|look)\b/.test(text)) {
-        return "what_do_you_see";
+      if (
+        /\b(what do you see|what can you see|what is in front|whats in front|what objects|objects are visible|visible objects|look)\b/.test(
+          text
+        )
+      ) {
+        return { type: "what_do_you_see" };
       }
       if (/\b(repeat|say that again|pardon)\b/.test(text)) {
-        return "repeat";
+        return { type: "repeat" };
       }
       if (/\b(help|commands|what can i say)\b/.test(text)) {
-        return "help";
+        return { type: "help" };
       }
-      return "unknown";
+      return { type: "unknown" };
     }
   }
 

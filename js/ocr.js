@@ -69,7 +69,7 @@
     _cleanText(text) {
       const lines = String(text || "")
         .split(/\r?\n/)
-        .map((line) => line.replace(/[^\w\s.,:;!?'"()/%-]/g, " ").replace(/\s+/g, " ").trim())
+        .map((line) => line.replace(/[^\w\s.,:;!?'"()/%$₹€£¥#&+@-]/g, " ").replace(/\s+/g, " ").trim())
         .filter((line) => {
           // Drop single-character or non-alphanumeric OCR noise
           const alnum = line.replace(/[^a-zA-Z0-9]/g, "");
@@ -77,6 +77,19 @@
         });
 
       return lines.join(". ").replace(/\.{2,}/g, ".").trim();
+    }
+
+    /**
+     * Extracts price-like tokens when the user specifically asks to read a price.
+     */
+    extractPriceText(cleanedText) {
+      const text = String(cleanedText || "").trim();
+      if (!text) return "";
+      const matches = text.match(/(?:[$₹€£¥]\s*\d+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?\s*(?:usd|inr|rs|eur|gbp|dollars|rupees))/gi);
+      if (matches && matches.length > 0) {
+        return `Price appears to be ${matches.join(", ")}. Full text: ${text}`;
+      }
+      return text;
     }
 
     async terminate() {
