@@ -17,6 +17,7 @@
 
   // CORS-enabled YOLO26n ONNX model sources (with embedded Ultralytics metadata)
   const LOCAL_MODEL_URL = "./models/yolo26n.onnx";
+  const CUSTOM_STAIRS_MODEL_URL = "./models/best.onnx";
   const REMOTE_MODEL_URLS = [
     "https://huggingface.co/zwh20081/yolo26-onnx/resolve/main/yolo26n.onnx",
     "https://huggingface.co/onnx-community/yolo26n-ONNX/resolve/main/onnx/model.onnx",
@@ -25,6 +26,7 @@
   const IDB_NAME = "visionmate-ai-cache";
   const IDB_STORE = "models";
   const MODEL_CACHE_KEY = "yolo26n-v1";
+  const CUSTOM_MODEL_CACHE_KEY = "visionmate-stairs-best-v1";
 
   const COCO_CLASSES = [
     "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck",
@@ -70,6 +72,9 @@
     computer: ["laptop", "tv"],
     drink: ["bottle", "cup", "wine glass"],
     water: ["bottle", "cup"],
+    stair: ["stairs", "upstair", "downstair"],
+    staircase: ["stairs", "upstair", "downstair"],
+    steps: ["stairs", "upstair", "downstair"],
   };
 
   const HAZARD_CLASSES = new Set([
@@ -83,6 +88,9 @@
     "stop sign",
     "fire hydrant",
     "dog",
+    "stairs",
+    "downstair",
+    "upstair",
   ]);
 
   const OBSTACLE_CLASSES = new Set([
@@ -167,6 +175,8 @@
 
       this.backend = null; // "ultralytics-yolo" | "ort-direct"
       this.yoloModel = null;
+      this.customModel = null;
+      this.customModelReady = false;
       this.ortSession = null;
       this.ortModule = null;
       this.ortCanvas = null;
@@ -241,9 +251,12 @@
         this.device = model.device === "webgpu" ? "webgpu" : "cpu";
         this.modelReady = true;
 
+        // Also load custom-trained stairs model (./models/best.onnx) if present
+        await this._loadCustomStairsModel(YOLO);
+
         this._emitStatus({
           state: "ready",
-          label: `YOLO26n: Ready (${this.device === "webgpu" ? "WebGPU" : "WASM"})`,
+          label: `YOLO26n${this.customModelReady ? " + Stairs" : ""}: Ready (${this.device === "webgpu" ? "WebGPU" : "WASM"})`,
           device: this.device,
           cached: this.modelCached,
         });
@@ -273,6 +286,30 @@
         throw new Error(
           `Unable to load YOLO26n ONNX model. ${fallbackErr && fallbackErr.message ? fallbackErr.message : "Check internet connection for initial download."}`
         );
+      }
+    }
+
+    async _loadCustomStairsModel(YOLO) {
+      try {
+        let bytes = await ModelStorage.get(CUSTOM_MODEL_CACHE_KEY);
+        if (!bytes || bytes.byteLength < 100000) {
+          bytes = await this._fetchBytesWithProgress(CUSTOM_STAIRS_MODEL_URL, false);
+          if (bytes && bytes.byteLength > 100000) {
+            await ModelStorage.set(CUSTOM_MODEL_CACHE_KEY, bytes);
+          }
+        }
+        if (!bytes || bytes.byteLength < 100000) return;
+
+        const customBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        this.customModel = await YOLO.load(customBytes, {
+          device: this.device === "webgpu" ? "webgpu" : "cpu",
+          wasmUrl: ULTRALYTICS_WASM_URL,
+        });
+        this.customModelReady = true;
+      } catch (err) {
+        console.warn("[VisionMate] Custom stairs model (./models/best.onnx) not loaded:", err);
+        this.customModel = null;
+        this.customModelReady = false;
       }
     }
 
@@ -501,6 +538,25 @@
           score: b.conf,
           bbox: [b.x1, b.y1, Math.max(1, b.x2 - b.x1), Math.max(1, b.y2 - b.y1)],
         }));
+
+        if (this.customModelReady && this.customModel) {
+          try {
+            const customRes = await this.customModel.predict(this.videoEl, {
+              conf: this.minConfidence,
+              iou: 0.45,
+            });
+            const customBoxes = (customRes && customRes.boxes ? customRes.boxes : [])
+              .filter((b) => b.name && !/^\d+$/.test(b.name))
+              .map((b) => ({
+                label: b.name,
+                score: b.conf,
+                bbox: [b.x1, b.y1, Math.max(1, b.x2 - b.x1), Math.max(1, b.y2 - b.y1)],
+              }));
+            rawItems = rawItems.concat(customBoxes);
+          } catch (_customErr) {
+            // Keep primary object detection running if custom model hiccups
+          }
+        }
       } else if (this.backend === "ort-direct" && this.ortSession) {
         rawItems = await this._detectDirectOrt(vw, vh);
         this.lastInferenceMs = Math.round(performance.now() - t0);
